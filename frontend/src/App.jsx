@@ -315,7 +315,7 @@ function RouteTab({ state }) {
       <section className="card mapcard"><MapView state={state} route={route} /></section>
       <aside><section className="card">
         <h2>Volunteer run {route && <em>{route.total_km} km</em>}</h2>
-        <p className="hint">Heuristic route (nearest neighbour + 2-opt), not OR-Tools. Distances are
+        <p className="hint">Method: {route?.method || '…'}. Not OR-Tools. Distances are
           straight-line, not road distance. All pickups come before deliveries.</p>
         <ol className="stops">
           <li><b>Start</b> {state.hub.name}</li>
