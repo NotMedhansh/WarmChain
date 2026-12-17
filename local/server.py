@@ -80,4 +80,5 @@ if __name__ == "__main__":
     with LOCK:
         print("seed:", json.dumps(app.reset()))
     print(f"WarmChain LOCAL mode on http://localhost:{port}  (admin token: {os.environ['ADMIN_TOKEN']})")
+    ThreadingHTTPServer.request_queue_size = 256
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
