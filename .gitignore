@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+.aws-sam/
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+samconfig.toml
+loadtest/results/*.json
+*.zip
+.DS_Store
