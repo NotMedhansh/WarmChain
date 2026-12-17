@@ -1,0 +1,201 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: WarmChain - fulfilment system for winter clothing donations (hackathon demo)
+
+Parameters:
+  AdminToken:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+    Description: Password for the demo controls (reset, cold wave). Choose your own. Never commit it.
+  VisionMode:
+    Type: String
+    Default: mock
+    AllowedValues: [mock, bedrock]
+    Description: mock = simulated tags, costs nothing. bedrock = real Amazon Bedrock calls (paid per call).
+  BedrockModelId:
+    Type: String
+    Default: apac.amazon.nova-lite-v1:0
+    Description: Bedrock model or inference profile ID that accepts images.
+  VisionDailyCap:
+    Type: Number
+    Default: 200
+    Description: Maximum Bedrock calls per day. After that donors fill the form by hand.
+  BudgetEmail:
+    Type: String
+    Default: ''
+    Description: Email for budget alerts. Leave empty to skip creating the budget.
+  BudgetLimitUsd:
+    Type: Number
+    Default: 5
+  EnableForecastSchedule:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  ThrottleRate:
+    Type: Number
+    Default: 50
+    Description: Steady requests per second allowed per route.
+  ThrottleBurst:
+    Type: Number
+    Default: 100
+
+Conditions:
+  CreateBudget: !Not [!Equals [!Ref BudgetEmail, '']]
+  ForecastEnabled: !Equals [!Ref EnableForecastSchedule, 'true']
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 29
+    CodeUri: backend/src/
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref Table
+        EVENT_BUS: !Ref Bus
+        EVENT_MODE: eventbridge
+        VISION_MODE: !Ref VisionMode
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        VISION_DAILY_CAP: !Ref VisionDailyCap
+
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+
+  PhotoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire-demo-photos, Status: Enabled, ExpirationInDays: 7}
+
+  Bus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub '${AWS::StackName}-bus'
+
+  AllocatorDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [content-type, x-admin-token, idempotency-key]
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ThrottleRate
+        ThrottlingBurstLimit: !Ref ThrottleBurst
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.handler
+      Environment:
+        Variables:
+          ADMIN_TOKEN: !Ref AdminToken
+          PHOTO_BUCKET: !Ref PhotoBucket
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref Table}
+        - S3WritePolicy: {BucketName: !Ref PhotoBucket}
+        - EventBridgePutEventsPolicy: {EventBusName: !Ref Bus}
+        - Statement:
+            - Effect: Allow
+              Action: bedrock:InvokeModel
+              Resource:
+                - arn:aws:bedrock:*::foundation-model/*
+                - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*'
+      Events:
+        Any:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Path: '/{proxy+}', Method: ANY}
+
+  AllocatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: allocator.handler
+      Timeout: 60
+      DeadLetterQueue: {Type: SQS, TargetArn: !GetAtt AllocatorDLQ.Arn}
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref Table}
+      Events:
+        DomainEvents:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref Bus
+            Pattern: {source: [warmchain]}
+
+  ForecastFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: forecast.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref Table}
+        - EventBridgePutEventsPolicy: {EventBusName: !Ref Bus}
+      Events:
+        Hourly:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 hour)
+            State: !If [ForecastEnabled, ENABLED, DISABLED]
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${ApiFunction}', RetentionInDays: 7}
+  AllocatorLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${AllocatorFunction}', RetentionInDays: 7}
+  ForecastLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${ForecastFunction}', RetentionInDays: 7}
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Condition: CreateBudget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${AWS::StackName}-monthly'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref BudgetLimitUsd, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+
+Outputs:
+  ApiUrl:
+    Description: Put this in the frontend as VITE_API_URL
+    Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com'
+  TableName:
+    Value: !Ref Table
+  PhotoBucketName:
+    Value: !Ref PhotoBucket
+  DeadLetterQueueUrl:
+    Value: !Ref AllocatorDLQ
