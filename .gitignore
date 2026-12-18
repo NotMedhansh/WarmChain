@@ -10,3 +10,5 @@ samconfig.toml
 loadtest/results/*.json
 *.zip
 .DS_Store
+# Internal project documentation
+docs/
