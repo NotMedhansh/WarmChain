@@ -66,9 +66,7 @@ everything back.
 Local mode uses an in-memory imitation of DynamoDB and serves one request at a
 time. It proves the logic, not concurrency.
 
-## Deploy to AWS
 
-Step-by-step, beginner-friendly, with budget alarm and teardown: [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Tests
 
